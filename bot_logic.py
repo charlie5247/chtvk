@@ -6,6 +6,7 @@ import secrets
 from dataclasses import dataclass, field
 from enum import Enum
 
+from faq_menu import FAQ_PAGE_SIZE
 from faq_search import Confidence, FAQSearch, SearchSettings, normalize_text
 from interaction_repository import InteractionRepository
 from operator_service import OperatorService
@@ -20,6 +21,7 @@ class ResponseType(str, Enum):
     SWITCHED_TO_BOT = "SWITCHED_TO_BOT"
     OPERATOR_MODE = "OPERATOR_MODE"
     FAQ_MENU = "FAQ_MENU"
+    WELCOME = "WELCOME"
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +35,8 @@ class BotResponse:
 
 OPERATOR_COMMANDS = {"оператор", "связаться с оператором", "позвать оператора", "живой оператор"}
 BOT_COMMANDS = {"вернуться к боту", "бот", "вернуться в меню"}
+WELCOME_COMMANDS = {"начать", "start", "привет", "здравствуйте"}
+WELCOME_TEXT = "Здравствуйте! Задайте вопрос или нажмите «Все вопросы», чтобы посмотреть список."
 NOT_FOUND_TEXT = "Я не нашёл точного ответа в базе. Вы можете сформулировать вопрос иначе или обратиться к оператору."
 OPERATOR_TEXT = (
     "Диалог передан оператору. Напишите ваш вопрос одним сообщением.\n"
@@ -86,6 +90,8 @@ class BotLogic:
             return BotResponse(ResponseType.OPERATOR_MODE, "")
 
         self.interactions.clear_clarification(vk_user_id)
+        if normalized in WELCOME_COMMANDS:
+            return self._respond(vk_user_id, BotResponse(ResponseType.WELCOME, WELCOME_TEXT))
         result = self.search_service.search(text)
         if result.confidence is Confidence.HIGH and result.faq:
             return self._respond(vk_user_id, BotResponse(ResponseType.FAQ_ANSWER, result.faq["answer"], result.faq["id"], confidence=result.confidence))
@@ -133,7 +139,7 @@ class BotLogic:
                     faqs = self.search_service.repository.active()
                     nonce = secrets.token_urlsafe(18)
                     self.interactions.save_faq_menu(vk_user_id, [faq["id"] for faq in faqs], nonce)
-                if page * 5 >= max(len(faqs), 1):
+                if page * FAQ_PAGE_SIZE >= max(len(faqs), 1):
                     return None
                 options = [{"faq_id": faq["id"], "question": faq["question"], "nonce": nonce} for faq in faqs]
                 return BotResponse(ResponseType.FAQ_MENU, "Выберите интересующий вопрос:", options=options, faq_id=page)

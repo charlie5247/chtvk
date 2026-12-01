@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from database import connect
+from faq_menu import FAQ_PAGE_SIZE
 from faq_search import FAQSearch
 from import_docx import import_faq
 from models import FAQ, utc_now
@@ -20,7 +21,7 @@ def menu_env(tmp_path):
     db = tmp_path / "menu.db"
     import_faq("chat_bot.docx", db, tmp_path / "export", tmp_path / "report")
     client = MockVKClient()
-    adapter = VKAdapter(lambda: connect(db), client, VKConfig(group_id=77, db_path=str(db), rate_limit_per_minute=100), sleep=lambda _: None)
+    adapter = VKAdapter(lambda: connect(db), client, VKConfig(group_id=77, db_path=str(db), rate_limit_per_minute=100, operator_user_ids=frozenset({200})), sleep=lambda _: None)
     return db, client, adapter
 
 
@@ -51,15 +52,58 @@ def test_menu_lists_active_deterministically_and_paginates(menu_env):
     assert result.response_type == "FAQ_MENU"
     assert client.sent[-1].text == "Выберите интересующий вопрос:"
     assert client.callbacks[-1]["text"] == "Список вопросов открыт"
-    first_ids = [payload(row[0])["faq_id"] for row in keyboard["buttons"][:5]]
-    expected = [row[0] for row in connect(db).execute("SELECT id FROM faq WHERE active=1 ORDER BY priority,id LIMIT 5")]
+    first_ids = [payload(row[0])["faq_id"] for row in keyboard["buttons"][:FAQ_PAGE_SIZE]]
+    expected = [row[0] for row in connect(db).execute(
+        "SELECT id FROM faq WHERE active=1 ORDER BY priority,id LIMIT ?", (FAQ_PAGE_SIZE,)
+    )]
     assert first_ids == expected and inactive not in first_ids
-    assert len(keyboard["buttons"]) <= 7 and all(len(row) <= 2 for row in keyboard["buttons"])
+    assert FAQ_PAGE_SIZE == 4
+    assert len(keyboard["buttons"]) <= 6 and all(len(row) <= 2 for row in keyboard["buttons"])
     next_payload = payload(keyboard["buttons"][-2][-1])
     assert next_payload["action"] == "faq_page"
     adapter.handle_event(callback("next", next_payload))
     assert client.callbacks[-1]["text"] == "Страница открыта"
     assert payload(client.sent[-1].keyboard["buttons"][-2][0])["action"] == "faq_page"
+
+
+def test_every_active_faq_is_available_once_with_vk_safe_page_rows(menu_env):
+    db, client, adapter = menu_env
+    expected = [row[0] for row in connect(db).execute(
+        "SELECT id FROM faq WHERE active=1 ORDER BY priority,id"
+    )]
+    _, keyboard = open_menu(client, adapter, event_id="walk-open")
+    seen = []
+    row_counts = []
+    page_index = 0
+
+    while True:
+        row_counts.append(len(keyboard["buttons"]))
+        assert len(keyboard["buttons"]) <= 6
+        assert payload(keyboard["buttons"][-1][0])["action"] == "operator"
+        faq_payloads = [
+            payload(row[0]) for row in keyboard["buttons"]
+            if payload(row[0]).get("action") == "faq_select"
+        ]
+        assert 1 <= len(faq_payloads) <= FAQ_PAGE_SIZE
+        seen.extend(item["faq_id"] for item in faq_payloads)
+
+        navigation = keyboard["buttons"][-2]
+        nav_payloads = [payload(button) for button in navigation]
+        next_page = next((item for item in nav_payloads if item.get("page") == page_index + 1), None)
+        if next_page is None:
+            break
+        if page_index > 0:
+            assert {item["page"] for item in nav_payloads} == {page_index - 1, page_index + 1}
+        page_index += 1
+        result = adapter.handle_event(callback(f"walk-{page_index}", next_page))
+        assert result.response_type == "FAQ_MENU"
+        assert client.callbacks[-1]["text"] == "Страница открыта"
+        keyboard = client.sent[-1].keyboard
+
+    assert page_index >= 2  # includes a first, middle, and last page
+    assert seen == expected
+    assert len(seen) == len(set(seen))
+    assert max(row_counts) == 6
 
 
 def test_long_labels_are_visual_only_and_within_vk_limit(menu_env):
@@ -138,19 +182,27 @@ def test_menu_dedup_and_operator_handoff_invalidates_old_state(menu_env):
     assert adapter.handle_event(callback("old", selected)).status is AdapterStatus.NO_AUTOREPLY
 
 
-@pytest.mark.parametrize("command", ["/бот", "/bot", "  /БОТ  "])
-def test_outgoing_admin_returns_operator_to_bot(menu_env, command):
+@pytest.mark.parametrize("command", ["/бот 100", "/bot 100", "  /БОТ  100  "])
+def test_private_operator_command_returns_only_target_to_bot(menu_env, command):
     db, client, adapter = menu_env
     adapter.handle_event(callback("op-" + command, {"action": "operator"}))
+    adapter.handle_event(callback("other-op", {"action": "operator"}, user=101))
     before = client.call_count
-    event = outgoing("admin-" + command, command)
+    event = message("admin", command, user=200)
     assert adapter.handle_event(event).response_type == "SWITCHED_TO_BOT"
-    assert client.call_count == before + 1 and client.sent[-1].text.startswith("Автоматический помощник")
+    assert client.call_count == before + 2
+    user_notice, operator_notice = client.sent[-2:]
+    assert user_notice.peer_id == 100
+    assert user_notice.text == "Автоматический помощник снова включён. Можете задать вопрос."
+    assert operator_notice.peer_id == 200
     assert adapter.handle_event(event).status is AdapterStatus.DUPLICATE
-    assert connect(db).execute("SELECT mode FROM users WHERE vk_user_id=100").fetchone()[0] == "bot"
+    assert client.call_count == before + 2
+    with connect(db) as connection:
+        assert dict(connection.execute("SELECT vk_user_id, mode FROM users")) == {100: "bot", 101: "operator"}
+        assert not connection.execute("SELECT 1 FROM messages WHERE text=?", (command,)).fetchone()
 
 
-@pytest.mark.parametrize("text", ["бот", "/бот сейчас", "пожалуйста /бот", "верни /бот", "обычный ручной ответ"])
+@pytest.mark.parametrize("text", ["бот", "/бот", "/bot", "/bot 100", "/бот сейчас", "пожалуйста /бот", "верни /бот", "обычный ручной ответ"])
 def test_ordinary_outgoing_text_does_not_transition(menu_env, text):
     db, client, adapter = menu_env
     adapter.handle_event(callback("op-" + str(len(text)), {"action": "operator"}))
@@ -165,22 +217,21 @@ def test_admin_security_and_pending_cleanup(menu_env):
     adapter.handle_event(message("clarify", "для чего нужен электронный"))
     open_menu(client, adapter, event_id="menu")
     adapter.handle_event(callback("op", {"action": "operator"}))
+    sends = client.call_count
     for forged in (
-        outgoing("wrong-sender", "/бот", sender=-88),
-        outgoing("group", "/бот", peer=2_000_000_001),
+        message("wrong-sender", "/bot 100", user=201),
+        message("group", "/bot 100", user=200, peer=2_000_000_001),
+        message("user-slash", "/бот", user=100),
+        outgoing("outgoing-command", "/bot 100"),
     ):
-        adapter.handle_event(forged)
-    assert connect(db).execute("SELECT mode FROM users WHERE vk_user_id=100").fetchone()[0] == "operator"
-    # Incoming /бот follows the existing user command normalization, rather
-    # than the outgoing admin path, and is recorded as incoming.
-    adapter.handle_event(message("incoming", "/бот"))
+        assert adapter.handle_event(forged).status is AdapterStatus.NO_AUTOREPLY
+    assert client.call_count == sends
     connection = connect(db)
-    assert connection.execute("SELECT COUNT(*) FROM messages WHERE vk_user_id=100 AND direction='incoming' AND text='/бот'").fetchone()[0] == 1
-    adapter.handle_event(callback("op-again", {"action": "operator"}))
+    assert connection.execute("SELECT mode FROM users WHERE vk_user_id=100").fetchone()[0] == "operator"
     connection.execute("INSERT INTO pending_faq_menus(vk_user_id,faq_ids,nonce,created_at,expires_at) VALUES(?,?,?,?,?)", (100, "[1]", "stale", utc_now(), "2999-01-01T00:00:00+00:00"))
     connection.execute("INSERT OR REPLACE INTO pending_clarifications(vk_user_id,faq_ids,nonce,created_at,expires_at) VALUES(?,?,?,?,?)", (100, "[1]", "stale", utc_now(), "2999-01-01T00:00:00+00:00"))
     connection.commit(); connection.close()
-    adapter.handle_event(outgoing("valid", "/бот"))
+    adapter.handle_event(message("valid", "/бот 100", user=200))
     connection = connect(db)
     assert connection.execute("SELECT COUNT(*) FROM pending_clarifications WHERE vk_user_id=100").fetchone()[0] == 0
     assert connection.execute("SELECT COUNT(*) FROM pending_faq_menus WHERE vk_user_id=100").fetchone()[0] == 0
@@ -194,3 +245,15 @@ def test_existing_user_return_ux_is_preserved(menu_env):
     assert result.response_type == "SWITCHED_TO_BOT"
     assert client.sent[-1].text == "Автоматический помощник снова включён. Можете задать вопрос."
     assert client.callbacks[-1]["text"] == "Автоматический помощник включён"
+
+
+@pytest.mark.parametrize("text", ["Начать", "", "Привет!"])
+def test_vk_start_shows_all_questions_before_a_faq_query(menu_env, text):
+    _, client, adapter = menu_env
+    start = message("start", text)
+    if text != "Привет!":
+        start["object"]["message"]["payload"] = '{"command":"start"}'
+    assert adapter.handle_event(start).response_type == "WELCOME"
+    button = client.sent[-1].keyboard["buttons"][0][0]
+    assert button["action"]["label"] == "Все вопросы"
+    assert adapter.handle_event(callback("menu-from-start", payload(button))).response_type == "FAQ_MENU"

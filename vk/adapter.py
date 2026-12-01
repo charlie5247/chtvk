@@ -2,10 +2,11 @@
 
 import logging
 import random
+import re
 import sqlite3
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
 from bot_logic import BotLogic, ResponseType
@@ -23,6 +24,7 @@ TOO_LONG_TEXT = "Сообщение слишком длинное. Пожалу�
 RATE_LIMIT_TEXT = "Слишком много сообщений. Пожалуйста, попробуйте немного позже."
 CALLBACK_REJECTED_TEXT = "Этот вариант больше недоступен. Пожалуйста, задайте вопрос снова."
 STALE_CALLBACK_TEXT = "Кнопка устарела. Попробуйте ещё раз."
+OPERATOR_RETURN_COMMAND = re.compile(r"/(?:bot|бот)(?:\s+([0-9]{1,10}))?", re.IGNORECASE)
 STALE_MENU_TEXT = "Список устарел. Откройте вопросы заново."
 
 
@@ -71,13 +73,31 @@ class VKAdapter:
             keyboard = clarification_keyboard(response.options)
         elif response.type is ResponseType.FAQ_MENU:
             keyboard = faq_menu_keyboard(response.options, response.faq_id or 0)
-        elif response.type in {ResponseType.FAQ_ANSWER, ResponseType.NOT_FOUND, ResponseType.SWITCHED_TO_BOT}:
+        elif response.type in {ResponseType.FAQ_ANSWER, ResponseType.NOT_FOUND, ResponseType.SWITCHED_TO_BOT, ResponseType.WELCOME}:
             keyboard = operator_keyboard()
         elif response.type is ResponseType.SWITCHED_TO_OPERATOR:
             keyboard = bot_keyboard()
         self._send(event, response.text, keyboard)
         logger.info("VK response event_id=%s user_id=%s type=%s faq_id=%s confidence=%s", event.transport_event_id, event.user_id, response.type.value, response.faq_id, response.confidence.value if response.confidence else None)
         return AdapterResult(AdapterStatus.PROCESSED, response.type.value)
+
+    def _operator_return(
+        self, event: IncomingVKMessage, connection: sqlite3.Connection, target: str | None,
+    ) -> AdapterResult:
+        if event.peer_id != event.user_id or event.user_id not in self.config.operator_user_ids:
+            return AdapterResult(AdapterStatus.NO_AUTOREPLY)
+        target_id = int(target) if target else 0
+        if not 0 < target_id < 2_000_000_000 or target_id == event.user_id:
+            self._send(event, "Укажите числовой ID пользователя: /bot 123456789")
+            return AdapterResult(AdapterStatus.INVALID_EVENT)
+        response = BotLogic(connection).operator_return_to_bot(target_id)
+        if response is None:
+            self._send(event, "Этот диалог сейчас не в режиме оператора.")
+            return AdapterResult(AdapterStatus.NO_AUTOREPLY)
+        target_event = replace(event, peer_id=target_id, user_id=target_id)
+        result = self._dispatch(target_event, response)
+        self._send(event, "Автоответы в диалоге включены.")
+        return result
 
     def _callback(self, event: IncomingVKMessage, logic: BotLogic):
         payload = event.payload or {}
@@ -125,17 +145,14 @@ class VKAdapter:
             if not dedup.claim(event.transport_event_id):
                 return AdapterResult(AdapterStatus.DUPLICATE)
             if event.outgoing:
-                # Only a direct message authored by this community can be an
-                # operator command. Everything else fails closed and is ignored.
-                valid_sender = self.config.group_id is not None and event.sender_id == -self.config.group_id
-                direct_peer = event.peer_id == event.user_id and 0 < event.peer_id < 2_000_000_000
-                command = event.text.strip().casefold()
-                response = None
-                if valid_sender and direct_peer and command in {"/бот", "/bot"}:
-                    response = BotLogic(connection).operator_return_to_bot(event.user_id)
-                result = self._dispatch(event, response) if response is not None else AdapterResult(AdapterStatus.NO_AUTOREPLY)
                 dedup.finish(event.transport_event_id)
-                return result
+                return AdapterResult(AdapterStatus.NO_AUTOREPLY)
+            if event.raw_type == "message_new":
+                command = OPERATOR_RETURN_COMMAND.fullmatch(event.text.strip())
+                if command:
+                    result = self._operator_return(event, connection, command.group(1))
+                    dedup.finish(event.transport_event_id)
+                    return result
             # Callback events must always reach sendMessageEventAnswer; throttling
             # them here would leave a permanent spinner in the VK client.
             if event.raw_type == "message_new" and not self.rate_limiter.allow(event.user_id):
@@ -149,7 +166,13 @@ class VKAdapter:
                 return AdapterResult(AdapterStatus.INPUT_TOO_LONG)
 
             logic = BotLogic(connection)
-            response = self._callback(event, logic) if event.raw_type == "message_event" else logic.handle_message(event.user_id, event.text)
+            if event.raw_type == "message_event":
+                response = self._callback(event, logic)
+            else:
+                text = event.text
+                if not text.strip() and (event.payload or {}).get("command") == "start":
+                    text = "начать"
+                response = logic.handle_message(event.user_id, text)
             if event.raw_type == "message_event":
                 action = (event.payload or {}).get("action")
                 if response is None or response.type is ResponseType.OPERATOR_MODE:

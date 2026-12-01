@@ -39,6 +39,15 @@ def test_mock_config_needs_no_token(monkeypatch):
     assert VKConfig.from_env().token is None
 
 
+
+def test_operator_ids_from_environment(monkeypatch):
+    monkeypatch.setenv("VK_MODE", "mock")
+    monkeypatch.setenv("VK_OPERATOR_USER_IDS", "100, 200")
+    assert VKConfig.from_env().operator_user_ids == frozenset({100, 200})
+    monkeypatch.setenv("VK_OPERATOR_USER_IDS", "100, -200")
+    with pytest.raises(ConfigurationError, match="VK_OPERATOR_USER_IDS"):
+        VKConfig.from_env()
+
 def test_production_requires_secrets(monkeypatch):
     monkeypatch.delenv("VK_TOKEN", raising=False); monkeypatch.delenv("VK_GROUP_ID", raising=False); monkeypatch.setenv("VK_MODE", "production")
     with pytest.raises(ConfigurationError) as error:
