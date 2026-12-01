@@ -21,7 +21,7 @@ def menu_env(tmp_path):
     db = tmp_path / "menu.db"
     import_faq("chat_bot.docx", db, tmp_path / "export", tmp_path / "report")
     client = MockVKClient()
-    adapter = VKAdapter(lambda: connect(db), client, VKConfig(group_id=77, db_path=str(db), rate_limit_per_minute=100, operator_user_ids=frozenset({200})), sleep=lambda _: None)
+    adapter = VKAdapter(lambda: connect(db), client, VKConfig(group_id=77, db_path=str(db), rate_limit_per_minute=100, operators_path=str(tmp_path / "operators.txt")), sleep=lambda _: None)
     return db, client, adapter
 
 
@@ -182,26 +182,6 @@ def test_menu_dedup_and_operator_handoff_invalidates_old_state(menu_env):
     assert adapter.handle_event(callback("old", selected)).status is AdapterStatus.NO_AUTOREPLY
 
 
-@pytest.mark.parametrize("command", ["/бот 100", "/bot 100", "  /БОТ  100  "])
-def test_private_operator_command_returns_only_target_to_bot(menu_env, command):
-    db, client, adapter = menu_env
-    adapter.handle_event(callback("op-" + command, {"action": "operator"}))
-    adapter.handle_event(callback("other-op", {"action": "operator"}, user=101))
-    before = client.call_count
-    event = message("admin", command, user=200)
-    assert adapter.handle_event(event).response_type == "SWITCHED_TO_BOT"
-    assert client.call_count == before + 2
-    user_notice, operator_notice = client.sent[-2:]
-    assert user_notice.peer_id == 100
-    assert user_notice.text == "Автоматический помощник снова включён. Можете задать вопрос."
-    assert operator_notice.peer_id == 200
-    assert adapter.handle_event(event).status is AdapterStatus.DUPLICATE
-    assert client.call_count == before + 2
-    with connect(db) as connection:
-        assert dict(connection.execute("SELECT vk_user_id, mode FROM users")) == {100: "bot", 101: "operator"}
-        assert not connection.execute("SELECT 1 FROM messages WHERE text=?", (command,)).fetchone()
-
-
 @pytest.mark.parametrize("text", ["бот", "/бот", "/bot", "/bot 100", "/бот сейчас", "пожалуйста /бот", "верни /бот", "обычный ручной ответ"])
 def test_ordinary_outgoing_text_does_not_transition(menu_env, text):
     db, client, adapter = menu_env
@@ -210,32 +190,6 @@ def test_ordinary_outgoing_text_does_not_transition(menu_env, text):
     assert adapter.handle_event(outgoing("out-" + str(len(text)), text)).status is AdapterStatus.NO_AUTOREPLY
     assert client.call_count == sends
     assert connect(db).execute("SELECT mode FROM users WHERE vk_user_id=100").fetchone()[0] == "operator"
-
-
-def test_admin_security_and_pending_cleanup(menu_env):
-    db, client, adapter = menu_env
-    adapter.handle_event(message("clarify", "для чего нужен электронный"))
-    open_menu(client, adapter, event_id="menu")
-    adapter.handle_event(callback("op", {"action": "operator"}))
-    sends = client.call_count
-    for forged in (
-        message("wrong-sender", "/bot 100", user=201),
-        message("group", "/bot 100", user=200, peer=2_000_000_001),
-        message("user-slash", "/бот", user=100),
-        outgoing("outgoing-command", "/bot 100"),
-    ):
-        assert adapter.handle_event(forged).status is AdapterStatus.NO_AUTOREPLY
-    assert client.call_count == sends
-    connection = connect(db)
-    assert connection.execute("SELECT mode FROM users WHERE vk_user_id=100").fetchone()[0] == "operator"
-    connection.execute("INSERT INTO pending_faq_menus(vk_user_id,faq_ids,nonce,created_at,expires_at) VALUES(?,?,?,?,?)", (100, "[1]", "stale", utc_now(), "2999-01-01T00:00:00+00:00"))
-    connection.execute("INSERT OR REPLACE INTO pending_clarifications(vk_user_id,faq_ids,nonce,created_at,expires_at) VALUES(?,?,?,?,?)", (100, "[1]", "stale", utc_now(), "2999-01-01T00:00:00+00:00"))
-    connection.commit(); connection.close()
-    adapter.handle_event(message("valid", "/бот 100", user=200))
-    connection = connect(db)
-    assert connection.execute("SELECT COUNT(*) FROM pending_clarifications WHERE vk_user_id=100").fetchone()[0] == 0
-    assert connection.execute("SELECT COUNT(*) FROM pending_faq_menus WHERE vk_user_id=100").fetchone()[0] == 0
-    assert connection.execute("SELECT mode FROM users WHERE vk_user_id=100").fetchone()[0] == "bot"
 
 
 def test_existing_user_return_ux_is_preserved(menu_env):

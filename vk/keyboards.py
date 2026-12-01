@@ -48,3 +48,10 @@ def faq_menu_keyboard(options: list[dict], page: int) -> dict:
         buttons.append(navigation)
     buttons.append([_button("Связаться с оператором", {"action": "operator"}, "primary")])
     return {"inline": True, "buttons": buttons}
+
+
+def handoff_keyboard(ticket: str) -> dict:
+    return {"inline": True, "buttons": [[
+        _button("Взять обращение", {"action": "handoff_take", "ticket": ticket}, "primary"),
+        _button("Вернуть бота", {"action": "handoff_close", "ticket": ticket}),
+    ]]}

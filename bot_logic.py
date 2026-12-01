@@ -8,6 +8,7 @@ from enum import Enum
 
 from faq_menu import FAQ_PAGE_SIZE
 from faq_search import Confidence, FAQSearch, SearchSettings, normalize_text
+from handoff_repository import HandoffRepository
 from interaction_repository import InteractionRepository
 from operator_service import OperatorService
 from user_repository import UserRepository
@@ -40,7 +41,7 @@ WELCOME_TEXT = "Здравствуйте! Задайте вопрос или н�
 NOT_FOUND_TEXT = "Я не нашёл точного ответа в базе. Вы можете сформулировать вопрос иначе или обратиться к оператору."
 OPERATOR_TEXT = (
     "Диалог передан оператору. Напишите ваш вопрос одним сообщением.\n"
-    "Пока диалог передан оператору, автоматические ответы отключены."
+    "Пока диалог передан оператору, автоматические ответы отключены. Ответ может занять время."
 )
 BOT_TEXT = "Автоматический помощник снова включён. Можете задать вопрос."
 logger = logging.getLogger(__name__)
@@ -52,6 +53,7 @@ class BotLogic:
         self.search_service = FAQSearch(connection, settings)
         self.users = UserRepository(connection, auto_commit=False)
         self.operator = OperatorService(self.users)
+        self.handoffs = HandoffRepository(connection)
         self.interactions = InteractionRepository(connection, auto_commit=False)
 
     def _respond(self, vk_user_id: int, response: BotResponse) -> BotResponse:
@@ -77,11 +79,10 @@ class BotLogic:
 
         # This check intentionally precedes operator-mode suppression.
         if normalized in BOT_COMMANDS:
-            self.interactions.clear_clarification(vk_user_id)
-            self.interactions.clear_faq_menu(vk_user_id)
-            self.operator.switch_to_bot(vk_user_id)
-            return self._respond(vk_user_id, BotResponse(ResponseType.SWITCHED_TO_BOT, BOT_TEXT))
+            return self._return_to_bot(vk_user_id)
         if normalized in OPERATOR_COMMANDS:
+            if not self.handoffs.open(vk_user_id):
+                return BotResponse(ResponseType.OPERATOR_MODE, "")
             self.interactions.clear_clarification(vk_user_id)
             self.interactions.clear_faq_menu(vk_user_id)
             self.operator.switch_to_operator(vk_user_id)
@@ -162,15 +163,29 @@ class BotLogic:
             self.interactions.clear_faq_menu(vk_user_id)
             return self._respond(vk_user_id, BotResponse(ResponseType.FAQ_ANSWER, faq["answer"], faq_id, confidence=Confidence.HIGH))
 
-    def operator_return_to_bot(self, vk_user_id: int) -> BotResponse | None:
+    def _return_to_bot(self, vk_user_id: int) -> BotResponse:
+        self.handoffs.close(vk_user_id)
+        self.interactions.clear_clarification(vk_user_id)
+        self.interactions.clear_faq_menu(vk_user_id)
+        self.operator.switch_to_bot(vk_user_id)
+        return self._respond(vk_user_id, BotResponse(ResponseType.SWITCHED_TO_BOT, BOT_TEXT))
+
+    def handle_operator_action(self, ticket: str, operator_id: int, *, close: bool) -> str:
+        # Serialize reading the assignment and choosing its next state.
         with self.connection:
-            self.users.get_or_create_user(vk_user_id)
-            if not self.operator.is_operator_mode(vk_user_id):
-                return None
-            self.interactions.clear_clarification(vk_user_id)
-            self.interactions.clear_faq_menu(vk_user_id)
-            self.operator.switch_to_bot(vk_user_id)
-            return self._respond(vk_user_id, BotResponse(ResponseType.SWITCHED_TO_BOT, BOT_TEXT))
+            self.connection.execute("BEGIN IMMEDIATE")
+            handoff = self.handoffs.for_operator(ticket, operator_id)
+            if handoff is None:
+                return "Обращение уже закрыто или недоступно."
+            if handoff["assigned_to"] not in (None, operator_id):
+                return f"Обращение уже взял оператор VK ID {handoff['assigned_to']}."
+            if close:
+                user_id = handoff["user_id"]
+                self._return_to_bot(user_id)
+                self.handoffs.confirm_return(user_id)
+                return "Автоответы в диалоге включены."
+            self.handoffs.assign(ticket, operator_id)
+            return "Обращение закреплено за вами."
 
 
 def handle_message(vk_user_id: int, text: str, connection: sqlite3.Connection) -> BotResponse:
