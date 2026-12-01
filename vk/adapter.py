@@ -2,19 +2,22 @@
 
 import logging
 import random
+import re
 import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 
-from bot_logic import BotLogic, ResponseType
+from bot_logic import OPERATOR_COMMANDS, BotLogic, ResponseType
+from faq_search import normalize_text
 
 from .client import VKClientProtocol
 from .config import VKConfig
 from .deduplication import EventDeduplicator
 from .events import IncomingVKMessage, parse_event
 from .exceptions import PermanentVKError, TemporaryVKError, ValidationError
+from .handoffs import HandoffNotifier, read_operator_ids
 from .keyboards import bot_keyboard, clarification_keyboard, faq_menu_keyboard, operator_keyboard
 from .rate_limit import RateLimiter
 
@@ -23,6 +26,8 @@ TOO_LONG_TEXT = "Сообщение слишком длинное. Пожалу�
 RATE_LIMIT_TEXT = "Слишком много сообщений. Пожалуйста, попробуйте немного позже."
 CALLBACK_REJECTED_TEXT = "Этот вариант больше недоступен. Пожалуйста, задайте вопрос снова."
 STALE_CALLBACK_TEXT = "Кнопка устарела. Попробуйте ещё раз."
+OLD_OPERATOR_COMMAND = re.compile(r"/(?:bot|бот)(?:\s+[0-9]{1,10})?", re.IGNORECASE)
+HANDOFF_ACTIONS = ("handoff_take", "handoff_close")
 STALE_MENU_TEXT = "Список устарел. Откройте вопросы заново."
 
 
@@ -50,6 +55,7 @@ class VKAdapter:
         self.config = config
         self.rate_limiter = RateLimiter(config.rate_limit_per_minute)
         self.sleep = sleep
+        self.handoff_notifier = HandoffNotifier(connection_factory, client, config.operators_path)
 
     def _send(self, event: IncomingVKMessage, text: str, keyboard: dict | None = None) -> None:
         for attempt in range(3):
@@ -71,13 +77,30 @@ class VKAdapter:
             keyboard = clarification_keyboard(response.options)
         elif response.type is ResponseType.FAQ_MENU:
             keyboard = faq_menu_keyboard(response.options, response.faq_id or 0)
-        elif response.type in {ResponseType.FAQ_ANSWER, ResponseType.NOT_FOUND, ResponseType.SWITCHED_TO_BOT}:
+        elif response.type in {ResponseType.FAQ_ANSWER, ResponseType.NOT_FOUND, ResponseType.SWITCHED_TO_BOT, ResponseType.WELCOME}:
             keyboard = operator_keyboard()
         elif response.type is ResponseType.SWITCHED_TO_OPERATOR:
             keyboard = bot_keyboard()
         self._send(event, response.text, keyboard)
         logger.info("VK response event_id=%s user_id=%s type=%s faq_id=%s confidence=%s", event.transport_event_id, event.user_id, response.type.value, response.faq_id, response.confidence.value if response.confidence else None)
         return AdapterResult(AdapterStatus.PROCESSED, response.type.value)
+
+    def _operator_callback(self, event: IncomingVKMessage, connection: sqlite3.Connection) -> AdapterResult:
+        payload = event.payload or {}
+        ticket = payload.get("ticket")
+        operators = read_operator_ids(self.config.operators_path)
+        if (
+            event.peer_id != event.user_id or event.user_id not in (operators or set())
+            or not isinstance(ticket, str) or len(ticket) != 24
+        ):
+            self._answer_callback(event, "Обращение недоступно.")
+            return AdapterResult(AdapterStatus.INVALID_EVENT)
+        close = payload["action"] == "handoff_close"
+        result = BotLogic(connection).handle_operator_action(ticket, event.user_id, close=close)
+        if close:
+            self.handoff_notifier.ready.set()
+        self._answer_callback(event, result)
+        return AdapterResult(AdapterStatus.PROCESSED)
 
     def _callback(self, event: IncomingVKMessage, logic: BotLogic):
         payload = event.payload or {}
@@ -124,16 +147,13 @@ class VKAdapter:
         try:
             if not dedup.claim(event.transport_event_id):
                 return AdapterResult(AdapterStatus.DUPLICATE)
-            if event.outgoing:
-                # Only a direct message authored by this community can be an
-                # operator command. Everything else fails closed and is ignored.
-                valid_sender = self.config.group_id is not None and event.sender_id == -self.config.group_id
-                direct_peer = event.peer_id == event.user_id and 0 < event.peer_id < 2_000_000_000
-                command = event.text.strip().casefold()
-                response = None
-                if valid_sender and direct_peer and command in {"/бот", "/bot"}:
-                    response = BotLogic(connection).operator_return_to_bot(event.user_id)
-                result = self._dispatch(event, response) if response is not None else AdapterResult(AdapterStatus.NO_AUTOREPLY)
+            if event.outgoing or (
+                event.raw_type == "message_new" and OLD_OPERATOR_COMMAND.fullmatch(event.text.strip())
+            ):
+                dedup.finish(event.transport_event_id)
+                return AdapterResult(AdapterStatus.NO_AUTOREPLY)
+            if event.raw_type == "message_event" and (event.payload or {}).get("action") in HANDOFF_ACTIONS:
+                result = self._operator_callback(event, connection)
                 dedup.finish(event.transport_event_id)
                 return result
             # Callback events must always reach sendMessageEventAnswer; throttling
@@ -148,8 +168,26 @@ class VKAdapter:
                 dedup.finish(event.transport_event_id)
                 return AdapterResult(AdapterStatus.INPUT_TOO_LONG)
 
+            if event.peer_id != event.user_id:
+                action = (event.payload or {}).get("action")
+                if event.raw_type == "message_event" and action == "operator":
+                    self._answer_callback(event, "Запросить оператора можно в личном диалоге с сообществом.")
+                    dedup.finish(event.transport_event_id)
+                    return AdapterResult(AdapterStatus.NO_AUTOREPLY)
+                if event.raw_type == "message_new" and normalize_text(event.text) in OPERATOR_COMMANDS:
+                    dedup.finish(event.transport_event_id)
+                    return AdapterResult(AdapterStatus.NO_AUTOREPLY)
+
             logic = BotLogic(connection)
-            response = self._callback(event, logic) if event.raw_type == "message_event" else logic.handle_message(event.user_id, event.text)
+            if event.raw_type == "message_event":
+                response = self._callback(event, logic)
+            else:
+                text = event.text
+                if not text.strip() and (event.payload or {}).get("command") == "start":
+                    text = "начать"
+                response = logic.handle_message(event.user_id, text)
+            if response is not None and response.type is ResponseType.SWITCHED_TO_OPERATOR:
+                self.handoff_notifier.ready.set()
             if event.raw_type == "message_event":
                 action = (event.payload or {}).get("action")
                 if response is None or response.type is ResponseType.OPERATOR_MODE:

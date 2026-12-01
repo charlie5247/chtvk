@@ -71,6 +71,22 @@ CREATE TABLE IF NOT EXISTS pending_faq_menus (
 );
 CREATE INDEX IF NOT EXISTS idx_pending_faq_menus_expiry
     ON pending_faq_menus(expires_at);
+CREATE TABLE IF NOT EXISTS operator_handoffs (
+    user_id INTEGER PRIMARY KEY REFERENCES users(vk_user_id) ON DELETE CASCADE,
+    ticket TEXT NOT NULL UNIQUE,
+    assigned_to INTEGER
+);
+CREATE TABLE IF NOT EXISTS handoff_deliveries (
+    ticket TEXT NOT NULL REFERENCES operator_handoffs(ticket) ON DELETE CASCADE,
+    operator_id INTEGER NOT NULL,
+    random_id INTEGER NOT NULL,
+    delivered INTEGER NOT NULL DEFAULT 0 CHECK (delivered IN (0, 1)),
+    PRIMARY KEY (ticket, operator_id)
+);
+CREATE TABLE IF NOT EXISTS handoff_confirmations (
+    user_id INTEGER PRIMARY KEY REFERENCES users(vk_user_id) ON DELETE CASCADE,
+    random_id INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS processed_vk_events (
     event_id TEXT PRIMARY KEY,
     status TEXT NOT NULL CHECK (status IN ('PROCESSING', 'DONE', 'FAILED')),

@@ -1,5 +1,6 @@
 """Validated internal representations of supported VK events."""
 
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -52,6 +53,11 @@ def parse_event(raw: object) -> IncomingVKMessage | None:
     if timestamp is not None and type(timestamp) is not int:
         raise ValidationError("Некорректный timestamp")
     payload = message.get("payload")
+    if event_type == "message_new" and isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except (ValueError, RecursionError) as exc:
+            raise ValidationError("Некорректный payload сообщения") from exc
     if payload is not None and not isinstance(payload, dict):
         raise ValidationError("Некорректный callback payload")
     callback_event_id = message.get("event_id") if event_type == "message_event" else None

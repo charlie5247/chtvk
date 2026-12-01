@@ -39,6 +39,13 @@ def test_mock_config_needs_no_token(monkeypatch):
     assert VKConfig.from_env().token is None
 
 
+
+def test_operator_file_path_from_environment(monkeypatch):
+    monkeypatch.setenv("VK_MODE", "mock")
+    monkeypatch.setenv("VK_OPERATORS_PATH", "custom/operators.txt")
+    assert VKConfig.from_env().operators_path == "custom/operators.txt"
+
+
 def test_production_requires_secrets(monkeypatch):
     monkeypatch.delenv("VK_TOKEN", raising=False); monkeypatch.delenv("VK_GROUP_ID", raising=False); monkeypatch.setenv("VK_MODE", "production")
     with pytest.raises(ConfigurationError) as error:

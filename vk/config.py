@@ -16,6 +16,7 @@ class VKConfig:
     event_dedup_ttl_seconds: int = 86400
     max_input_length: int = 4096
     db_path: str = "data/bot.db"
+    operators_path: str = "operators.txt"
 
     @classmethod
     def from_env(cls) -> "VKConfig":
@@ -29,7 +30,11 @@ class VKConfig:
             maximum = int(os.getenv("VK_MAX_INPUT_LENGTH", "4096"))
         except ValueError as exc:
             raise ConfigurationError("Числовая настройка VK имеет неверный формат") from exc
-        config = cls(mode, os.getenv("VK_TOKEN") or None, group, os.getenv("VK_API_VERSION", "5.199"), rate, ttl, maximum, os.getenv("BOT_DB_PATH", "data/bot.db"))
+        config = cls(
+            mode, os.getenv("VK_TOKEN") or None, group, os.getenv("VK_API_VERSION", "5.199"),
+            rate, ttl, maximum, os.getenv("BOT_DB_PATH", "data/bot.db"),
+            os.getenv("VK_OPERATORS_PATH", "operators.txt"),
+        )
         if rate <= 0 or ttl <= 0 or maximum <= 0:
             raise ConfigurationError("Лимиты VK должны быть положительными")
         if mode == "production" and (not config.token or not config.group_id):
